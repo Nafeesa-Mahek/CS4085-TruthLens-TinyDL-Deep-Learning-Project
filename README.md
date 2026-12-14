@@ -21,4 +21,6 @@ The deployed TruthLens application (built on the distilled, INT8-quantized Mobil
 | `Item_2/` | Milestone 1 & 2 reports, M0 training notebook |
 | `Item_3/` | Preliminary results report, M1 & M2 training notebook |
 | `Item_4/` | Final evaluation and multi-seed experiment notebooks |
+| `Item_4/Final_Paper/` | Final research paper (PDF) and its LaTeX source with figures (`LaTeX_Source/`) |
+| `Item_4/Poster/` | A1 research poster (PowerPoint and PDF) |
 | `dataset/` | Dataset generation code and train/val/test splits |

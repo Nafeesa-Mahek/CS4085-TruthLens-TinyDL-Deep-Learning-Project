@@ -1,0 +1,349 @@
+% TruthLens -- CS4085 Deep Learning, Final Research Paper (Item 4)
+% IEEE conference format. On Overleaf: upload this file and all figure files in this folder
+% (IEEEtran.cls is built into Overleaf; a copy is included for local builds).
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\begin{document}
+
+\title{TruthLens: Distilling and Quantizing a Tiny\\AI-Image Detector\\[0.4em]
+\normalsize CS4085 Deep Learning, Final Research Paper}
+
+\author{\IEEEauthorblockN{Nafeesa Mahek (S23108186)}
+\IEEEauthorblockA{\textit{Department of Computer Science}\\
+\textit{Effat University}\\
+Jeddah, Saudi Arabia\\
+nmmahek@effat.edu.sa}
+\and
+\IEEEauthorblockN{Najeyah Waseem (S23108393)}
+\IEEEauthorblockA{\textit{Department of Computer Science}\\
+\textit{Effat University}\\
+Jeddah, Saudi Arabia\\
+nwahmed@effat.edu.sa}
+\and
+\IEEEauthorblockN{Dr Naila Marir}
+\IEEEauthorblockA{\textit{Supervisor}\\
+\textit{Effat College of Engineering}\\
+\textit{Effat University}\\
+Jeddah, Saudi Arabia\\
+namarir@effatuniversity.edu.sa}
+\and
+\IEEEauthorblockA{\parbox{\textwidth}{\centering\footnotesize
+GitHub: \url{https://github.com/Nafeesa-Mahek/CS4085-TruthLens-TinyDL-Deep-Learning-Project}\\
+Video demo: \url{https://youtu.be/ipaxjiXzoPY}}}}
+
+\maketitle
+
+\begin{abstract}
+On-device detection of AI-generated images requires models that are compact and fast as well as accurate. This paper examines whether knowledge distillation from a ResNet-50 teacher improves a MobileNetV3-Small detector (M0), and whether the distilled student (M1) can subsequently be quantized to INT8 (M2) without forfeiting that improvement. All models were trained on a balanced 132,000-image subset of GenImage covering eight generators and evaluated on 16,000 held-out test images, with three training seeds per model. Distillation yielded only a marginal benefit: mean binary test accuracy rose from 96.32\% to 96.42\% (+0.10\,pp), and for one of the three seeds M1 performed worse than M0. Full post-training INT8 quantization reduced validation accuracy to 59.76\%. Retaining seven quantization-sensitive early blocks in FP32 and applying quantization-aware training produced M2, the strongest model overall: 96.62\%~$\pm$~0.18 test accuracy with 1.53\,M parameters, a 1.87\,MiB file ($3.11\times$ smaller than M1) and a median single-thread CPU latency of 6.12\,ms (10.3\% lower than M1). Neither hypothesis is fully supported. The distillation gain falls well short of the 1.5-point target and lies within the seed-to-seed variation, while the speed-up misses the 30\% target because the blocks that must remain in FP32 account for roughly half of the feature extractor's run time.
+\end{abstract}
+
+\begin{IEEEkeywords}
+AI-generated image detection, MobileNetV3-Small, knowledge distillation, INT8 quantization, quantization-aware training, GenImage, tiny deep learning.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern image generators produce pictures that most viewers cannot distinguish from photographs, and such images now circulate widely online. TruthLens is intended to become a mobile application that estimates whether an image on the user's screen is AI-generated. Running the detector on the device preserves privacy and allows offline use, but it also excludes the large detectors that dominate the literature. This trade-off is the central concern of tiny deep learning, the theme of this course: how much accuracy a compact model can retain, and at what computational cost.
+
+We study this trade-off through three models. M0 is an ImageNet-pretrained MobileNetV3-Small~\cite{howard2019} fine-tuned on our data. M1 shares its architecture, initialisation, data and training budget, but is additionally trained on the soft predictions of a ResNet-50 teacher~\cite{he2016} through knowledge distillation (KD)~\cite{hinton2015}. M2 is obtained by converting M1 to 8-bit integer arithmetic~\cite{jacob2018}.
+
+\textbf{Research question.} Does distillation from a ResNet-50 teacher improve the binary AI-generated image detection accuracy of MobileNetV3-Small on GenImage, and is this improvement preserved under INT8 quantization while model size and inference latency are reduced? Two hypotheses were fixed in Item~1 and are evaluated here without modification. The quality hypothesis, \textbf{H1}, states that M1 achieves at least 1.5 percentage points (pp) higher test accuracy than M0, averaged over three seeds, and that the gain exceeds the seed-to-seed standard deviation of either model. The cost hypothesis, \textbf{H2}, states that M2 is at least $3\times$ smaller and at least 30\% faster than M1 (median latency, batch size one, INT8-capable CPU) while retaining at least half of M1's gain over M0, i.e.\ $A(\mathrm{M2}) - A(\mathrm{M0}) \geq 0.5\,[A(\mathrm{M1}) - A(\mathrm{M0})]$. If M1 does not outperform M0, M2 is compared with M0 directly.
+
+\textbf{Contributions.} This paper makes three contributions. First, it presents a controlled three-seed comparison of M0, M1 and M2 on identical GenImage splits, in which the test set was accessed only after all models had been frozen and differences were assessed with paired significance tests. Second, it reports a negative result for distillation: a teacher that is approximately 2\,pp more accurate on validation data transfers only 0.10\,pp of test accuracy on average, an effect smaller than the variation between training seeds. Third, it provides a layer-wise quantization study explaining why full INT8 conversion fails for this network and why selective INT8 yields only a modest speed-up: the stem and early blocks are simultaneously the most quantization-sensitive and the most computationally expensive layers on a CPU.
+
+\begin{table}[t]
+\centering
+\caption{Dataset statistics (132,000 images, 256$\times$256 JPEG).}
+\label{tab:data}
+\begin{tabular}{lrrr}
+\toprule
+Category & Train & Validation & Test \\
+\midrule
+Total & 100,000 & 16,000 & 16,000 \\
+Real & 50,000 & 8,000 & 8,000 \\
+All AI-generated & 50,000 & 8,000 & 8,000 \\
+Per generator ($\times$8) & 6,250 & 1,000 & 1,000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Related Work}
+\textbf{Efficient backbones.} MobileNetV3 combines hardware-aware neural architecture search with depthwise-separable convolutions, squeeze-and-excitation (SE) modules and the h-swish activation in order to reduce inference cost on mobile CPUs~\cite{howard2019}. ResNet introduced residual connections that make very deep networks trainable~\cite{he2016}; we adopt ResNet-50 as the teacher. Neither work addresses the detection of synthetic images.
+
+\textbf{Model compression.} Hinton et al.~\cite{hinton2015} demonstrated that a compact network can learn from the temperature-softened outputs of a larger one. Jacob et al.~\cite{jacob2018} introduced integer-only inference together with quantization-aware training (QAT), and observed that compact architectures such as MobileNets lose more accuracy under quantization than larger models. Krishnamoorthi~\cite{krishnamoorthi2018} provides practical guidance on post-training quantization (PTQ) and QAT. These studies motivate M1 and M2, yet none evaluates the two techniques in combination for synthetic-image detection.
+
+\textbf{AI-generated image detection.} GenImage~\cite{zhu2023} pairs real ImageNet photographs with images from eight generators and shows that detectors degrade on generators not seen during training. LAID~\cite{chivaran2025} benchmarks lightweight detectors on a 100k/16k/16k GenImage subset and reports 95.19\% spatial-domain accuracy for MobileNetV3-Small, but applies neither distillation nor quantization and does not measure latency. Tiny-LaDeDa~\cite{cavia2024} distils a patch-level detector into a very small network and reports a 4.2\,mAP gain from distillation on different data. The same study notes that GenImage stores real images as JPEG and generated images as PNG, a difference that detectors may exploit as a shortcut.
+
+\textbf{Research gap.} Each of these components has been studied in isolation. What remains untested is ResNet-50-to-MobileNetV3-Small distillation followed by INT8 quantization on a single controlled GenImage subset, evaluated with consistent binary metrics and measured CPU latency. TruthLens addresses precisely this combination.
+
+\section{Data}
+\textbf{Source and splits.} We constructed a balanced subset of GenImage~\cite{zhu2023} (\url{https://github.com/GenImage-Dataset/GenImage}) that follows the split sizes used by LAID. It contains real ImageNet photographs and images produced by ADM, BigGAN, GLIDE, Midjourney, Stable Diffusion 1.4 (SD14) and 1.5 (SD15), VQDM and Wukong (Table~\ref{tab:data}). For each generator, 6,250 real and 6,250 generated training images were drawn from GenImage's training folders, and 2,000 real and 2,000 generated images from its validation folders; the latter were divided equally between our validation and test sets. Sampling used seed 42, and the three split manifests (\texttt{train.csv}, \texttt{val.csv}, \texttt{test.csv}) are available in the repository.
+
+\textbf{Labels.} The models are trained on nine classes (real or one of the eight generators), which provides the teacher with richer soft targets than a two-class formulation would. The primary task, however, is binary: an image is classified as AI-generated when $P(\mathrm{AI}) = 1 - P(\mathrm{real}) \geq 0.5$. Although the binary task is balanced, the real class contains eight times as many training images as any individual generator class. We nevertheless used unweighted cross-entropy for all models, since class re-weighting would bias the estimate of $P(\mathrm{real})$.
+
+\textbf{Preprocessing and leakage checks.} Each image was converted to RGB, resized so that its shorter side measured 256 pixels (bicubic interpolation), centre-cropped to 256$\times$256 and re-encoded as JPEG at quality 95. Applying the same encoding to real and generated images removes the JPEG-versus-PNG shortcut. During training, inputs were normalised with ImageNet statistics and augmented with random horizontal flips only. No output path or source file name occurs twice within or across splits, and training and evaluation images originate from different GenImage folders. Because these checks operate on file names, they cannot exclude visually near-identical images stored under different names.
+
+\textbf{Pilot study.} In Item~1, M0 was trained for two epochs on 9,375 training and 1,875 validation images from Tiny-GenImage at 224$\times$224 resolution. It reached 80.3\% validation accuracy and passed an overfit-one-batch test. An early ONNX INT8 export reduced model size by 3.3--3.5$\times$ but lowered accuracy to approximately 47\% on a Colab CPU lacking VNNI instructions. This outcome led us to plan QAT as a fallback for M2.
+
+\section{Methodology}
+Figure~\ref{fig:pipeline} summarises the three models and the numerical precision of each block in M2.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.936\textwidth]{fig1_pipeline.png}
+\caption{TruthLens pipeline and M2 architecture. Top: M0 and the ResNet-50 teacher are fine-tuned on the same data; M1 learns from the teacher's soft targets; M2 is obtained from M1 by selective QAT. Bottom: MobileNetV3-Small blocks with their MACs (Item~2 profile) and output resolution. Orange blocks stay in FP32 in M2 and green blocks run in INT8.}
+\label{fig:pipeline}
+\end{figure*}
+
+\textbf{M0: baseline.} M0 is the torchvision MobileNetV3-Small initialised with ImageNet weights and equipped with a nine-class head. A 3$\times$256$\times$256 input passes through a stride-2 stem, eleven inverted-residual blocks with depthwise convolutions (most of which include SE modules), a 1$\times$1 convolution to 576 channels, global average pooling and a 576$\,\to\,$1024$\,\to\,$9 classifier. The network has 1,527,081 parameters and requires 79.95\,M multiply--accumulate operations (MACs) per image, as counted with THOP. Prior to full training, an overfit-one-batch test on 16 images reached 100\% accuracy, confirming that the training pipeline was functioning correctly.
+
+\textbf{Teacher and M1: knowledge distillation.} The teacher is an ImageNet-pretrained ResNet-50 with a nine-class head, fine-tuned with the same data, optimiser, batch size and 10-epoch budget as M0. For seed 42, its best checkpoint (epoch 8) attains 98.46\% binary validation accuracy, 2.1\,pp above M0; the seed-43 and seed-44 teachers reach 98.30\% and 98.38\%, respectively. M1 is initialised from the same ImageNet weights as M0, so that the loss function is the only difference between them. With the teacher frozen, the student minimises
+\begin{equation}
+\mathcal{L} = \alpha\,\mathrm{CE}(y, p_s) + (1-\alpha)\,T^2\,\mathrm{KL}\big(p_t^{(T)} \,\|\, p_s^{(T)}\big),
+\end{equation}
+where $p_s$ and $p_t$ denote the student and teacher predictions and $p^{(T)}$ is the softmax at temperature $T$. We set $T = 4$ and $\alpha = 0.5$. The proposal had planned to tune both values on validation data, but the available GPU time did not permit this, so they were held fixed. In the seed-42 run, a Colab GPU limit interrupted M1 during epoch 4, and training resumed from the epoch-3 checkpoint with a newly initialised AdamW optimiser. Because distillation affects training only, M1 has exactly the same inference cost as M0.
+
+\textbf{M2: selective INT8 quantization.} M2 is derived from M1 using PyTorch FX graph-mode static quantization on the x86 backend~\cite{jacob2018,krishnamoorthi2018}. PTQ was calibrated on 1,024 stratified training images. We first evaluated full and partial PTQ before turning to QAT. Each QAT run starts from M1, inserts simulated INT8 rounding and fine-tunes for three epochs with nine-class cross-entropy (without the teacher), a learning rate of $10^{-5}$ and a batch size of 64; batch-normalisation statistics are frozen from epoch 2 and observers in epoch 3. The final configuration, QAT-B, keeps blocks 0--4, 7 and 8 in FP32 and quantizes all remaining layers, including the classifier, so that 95.1\% of the weights are stored in INT8. All PTQ and QAT decisions were based on seed-42 validation data. QAT-B was the only candidate that satisfied the H2 accuracy and compression requirements on validation data, and it was therefore selected as M2 before the test set was accessed. Seeds 43 and 44 reuse the QAT-B configuration without any further search.
+
+\textbf{Training setup.} All models are optimised with AdamW (learning rate $10^{-4}$, weight decay $10^{-4}$), a batch size of 64 and 10 epochs (plus 3 QAT epochs at $10^{-5}$ for M2), using 256$\times$256 inputs. Checkpoints are selected by validation binary accuracy, with macro-F1 as a tie-breaker. Training was performed on an NVIDIA Tesla T4 in Google Colab with Python 3.13, PyTorch 2.14.1 and torchvision 0.29.1. Every model was trained with seeds 42, 43 and 44; each seed has its own teacher, while the dataset split is shared across seeds.
+
+\textbf{Deployment and efficiency measurement.} M0, M1 and M2 are exported identically, as traced and frozen TorchScript models in channels-last memory format. Latency is measured on an Intel Xeon CPU at 2.20\,GHz (Colab, two logical cores) using a single thread and a batch size of one, excluding preprocessing. Each benchmark comprises five rounds of 50 warm-up and 300 timed inferences per model on 32 validation images, with the model order randomised; we report the median over 1,500 measurements. All nine models (three per seed) were benchmarked together within a single session. Model size refers to the deployment file size, and peak memory to the peak resident set size (RSS) of a separate inference process.
+
+\textbf{Evaluation protocol.} All checkpoint, quantization and deployment decisions were made on validation data. Before the test set was loaded, the SHA-256 hashes of the deployment files were verified, and the model selection, decision threshold (0.5) and evaluation protocol were locked. Each model was then evaluated once on the 16,000 test images. We report binary accuracy, macro-F1 and ROC-AUC, together with nine-class accuracy and macro-F1, as the mean $\pm$ sample standard deviation over the three seeds. Within each seed, models are compared on identical images using exact McNemar tests~\cite{mcnemar1947}, with Holm correction applied across all nine comparisons~\cite{holm1979}. Uncertainty in the mean gain over the three fixed seeds is estimated from 10,000 bootstrap resamples of the test images~\cite{efron1993}. These intervals capture test-set sampling variability only; with three seeds, variation between training runs is characterised solely by the standard deviation.
+
+\begin{table*}[t]
+\centering
+\caption{Final comparison, mean $\pm$ standard deviation over seeds 42, 43 and 44 on the 16,000 held-out test images. AUC standard deviations are 0.0002, 0.0010 and 0.0006. All models have 79.95\,M MACs. Latency is the median of 1,500 runs per model (1 CPU thread, batch 1, frozen TorchScript, channels-last), averaged over the three seeds. Peak RSS was measured once for the seed-42 models.}
+\label{tab:main}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccccccccc}
+\toprule
+ & & \multicolumn{3}{c}{Binary (test)} & \multicolumn{2}{c}{Nine-class (test)} & & & & \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-7}
+Model & Precision & Acc.\ (\%) & F1 (\%) & AUC & Acc.\ (\%) & F1 (\%) & Params & Size (MiB) & Latency (ms) & RSS (MiB) \\
+\midrule
+M0 (baseline) & FP32 & 96.32 $\pm$ 0.13 & 96.32 $\pm$ 0.13 & 0.9943 & 87.58 $\pm$ 0.37 & 80.53 $\pm$ 0.64 & 1.53\,M & 5.84 & 6.82 $\pm$ 0.02 & 277.3 \\
+M1 (distilled) & FP32 & 96.42 $\pm$ 0.36 & 96.42 $\pm$ 0.36 & 0.9945 & 87.75 $\pm$ 0.57 & 79.59 $\pm$ 0.49 & 1.53\,M & 5.84 & 6.83 $\pm$ 0.02 & 277.3 \\
+M2 (QAT-B) & INT8/FP32 & \textbf{96.62 $\pm$ 0.18} & \textbf{96.62 $\pm$ 0.18} & \textbf{0.9948} & \textbf{87.99 $\pm$ 0.20} & \textbf{80.80 $\pm$ 0.32} & 1.53\,M & \textbf{1.87} & \textbf{6.12 $\pm$ 0.02} & 277.3 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.717\textwidth]{fig2_confusion.png}
+\caption{Binary confusion matrices of the seed-42 models on the held-out test set (8,000 real and 8,000 AI-generated images). Percentages are row-normalised.}
+\label{fig:confusion}
+\end{figure*}
+
+\section{Results and Discussion}
+\subsection{Main Comparison}
+Table~\ref{tab:main} reports test performance alongside computational cost, and Figure~\ref{fig:seeds} presents the results for each seed. Averaged over three seeds, M1 is 0.10\,pp more accurate than M0, whereas M2 is 0.30\,pp more accurate than M0. M2 achieves the best value on every quality metric and, after M0, the smallest seed-to-seed spread. Distillation leaves the cost profile unchanged: M0 and M1 have identical parameter counts, MACs, file sizes and latencies. M2 retains the same parameters and MACs, but its file is $3.11\times$ smaller and its median latency 10.3\% lower than that of M1. Peak process memory is the same for all three models. Figure~\ref{fig:confusion} shows the distribution of binary errors for the seed-42 models, which we examine further in the error analysis.
+
+\subsection{Ablation Studies}
+All ablations were conducted on validation data with seed 42 and completed in Item~3, before the test set was accessed. The comparison between M0 and M1 constitutes the ablation with and without distillation. We had also planned to vary the temperature ($T \in \{2, 4, 8\}$) and to evaluate a binary teacher, but the GPU budget did not allow these experiments. The ablations therefore concentrate on the factor with the largest observed effect, namely which layers are quantized (Table~\ref{tab:ablation}, Figure~\ref{fig:ablation}).
+
+\begin{table}[t]
+\centering
+\caption{Quantization ablation (seed 42). PTQ sizes are saved state dictionaries; QAT sizes are the exported TorchScript files (QAT-A was not exported).}
+\label{tab:ablation}
+\begin{tabular}{llrrr}
+\toprule
+Config. & FP32 blocks & Acc.\ (\%) & MiB & Ratio \\
+\midrule
+\multicolumn{5}{l}{\textit{PTQ screening (2,048 balanced validation images)}} \\
+M1 & all (FP32 model) & 96.88 & 5.95 & 1.00 \\
+PTQ-A & none & 59.47 & 1.75 & 3.41 \\
+PTQ-D & 0--3 & 94.43 & 1.76 & 3.39 \\
+PTQ-E & 0--4 & 95.70 & 1.78 & 3.34 \\
+PTQ-F & 0--8 & 95.85 & 2.17 & 2.74 \\
+PTQ-G & all feature blocks & 96.78 & 4.15 & 1.43 \\
+PTQ-J & 0--4, 7, 8 & 96.14 & 1.90 & 3.14 \\
+\midrule
+\multicolumn{5}{l}{\textit{QAT, 3 epochs (full validation set)}} \\
+QAT-A & none & 79.39 & -- & -- \\
+QAT-B & 0--4, 7, 8 & 96.64 & 1.87 & 3.11 \\
+QAT-C & 0--4 & 96.21 & 1.75 & 3.33 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Full and partial PTQ.} Quantizing every layer of M1 (PTQ-A) reduced the file size by a factor of 3.4 but lowered validation accuracy from 96.50\% to 59.76\% (AUC 0.642); the resulting INT8 model classified 9,620 of the 16,000 images as real. Replacing the default observer with a MinMax observer, or the x86 backend with QNNPACK, degraded accuracy further (54.49\% and 48.58\% on the screening subset). Keeping the first four or five blocks in FP32 recovered most of the lost accuracy. The best PTQ configuration that still met the $3\times$ size target (PTQ-J) reached 95.63\% on the full validation set, 0.87\,pp below M1, which indicates that PTQ alone was insufficient.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.917\textwidth]{fig3_three_seed.pdf}
+\caption{Three-seed results on the test set. (a) Binary accuracy against median CPU latency; large markers are the mean $\pm$ standard deviation, small markers the individual seeds. M0 and M1 sit on top of each other because their latencies are effectively identical. The dashed line is the H2 latency target (30\% below M1). (b) Mean paired accuracy differences with 95\% bootstrap intervals over test images; grey markers are the single-seed differences, and the red line is the H1 target.}
+\label{fig:seeds}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.777\textwidth]{fig4_quant_ablation.png}
+\caption{Quantization ablation (seed 42, full validation set). (a) Binary accuracy of full and selective PTQ and QAT; labels give the FP32 blocks kept. (b) INT8 validation accuracy over the three QAT epochs.}
+\label{fig:ablation}
+\end{figure*}
+
+\textbf{Protected blocks during QAT.} Quantizing all layers (QAT-A) still incurred a loss of 17\,pp despite fine-tuning. Protecting seven blocks (QAT-B) restored M1's accuracy. Quantizing blocks 7 and 8 in addition (QAT-C) cost 0.43\,pp in exchange for a 6\% smaller file and approximately 5\% lower latency; because QAT-C did not meet the H2 accuracy requirement on validation data, QAT-B was selected.
+
+\textbf{Block sensitivity.} To identify the sensitive layers, each protected block was removed from the protected set in turn and the model was re-quantized with PTQ on a newly drawn 2,048-image validation subset (reference accuracy: 95.21\%). Quantizing the stem (block 0) reduced accuracy to 55.27\%, and quantizing block 2 reduced it to 81.45\%, whereas block 3 cost 1.7\,pp and blocks 7--8 only 0.7\,pp. Every configuration that quantized block 0 or block 2 fell to 82\% or below, even when it was faster. Sensitivity is thus concentrated in the first, high-resolution layers, where rounding errors are introduced early and propagate through the remainder of the network.
+
+\subsection{Statistical Significance}
+Table~\ref{tab:paired} reports the paired comparisons. The effect of distillation is inconsistent across seeds: M1 outperforms M0 by approximately 0.35--0.39\,pp for seeds 42 and 44, but underperforms it by 0.44\,pp for seed 43, and this deficit is itself significant after Holm correction. The mean gain of 0.10\,pp has a confidence interval that includes zero and is smaller than the standard deviation of either model (0.13 and 0.36\,pp). In contrast, M2 outperforms M1 for all three seeds, and the confidence intervals of the mean M2--M1 and M2--M0 gains lie above zero. An exact sign test over only three seeds cannot reach significance, however (Holm-adjusted $p = 0.75$ for M2 vs.\ M1); we therefore interpret M2's advantage as consistent but small. Test and validation accuracy differed by at most 0.34\,pp across all nine models, suggesting that validation-based model selection did not overfit the validation set.
+
+\begin{table}[t]
+\centering
+\caption{Paired test accuracy differences (pp). Parentheses: Holm-adjusted exact McNemar $p$-values (nine comparisons). CI: bootstrap over test images with the three seeds fixed.}
+\label{tab:paired}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccc}
+\toprule
+Seed & M1 $-$ M0 & M2 $-$ M1 & M2 $-$ M0 \\
+\midrule
+42 & $+$0.344 (0.111) & $+$0.081 (1.000) & $+$0.425 (0.040) \\
+43 & $-$0.444 (0.020) & $+$0.431 (0.012) & $-$0.013 (1.000) \\
+44 & $+$0.394 (0.040) & $+$0.094 (1.000) & $+$0.488 (0.006) \\
+\midrule
+Mean & $+$0.098 & $+$0.202 & $+$0.300 \\
+95\% CI & [$-$0.081, 0.275] & [0.054, 0.350] & [0.131, 0.469] \\
+Seed SD & 0.470 & 0.199 & 0.272 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Effect of the inference runtime on median latency (seed 42, Item 3 exploratory benchmarks, validation images, 1 thread). Rows 1--2 come from one session and row 3 from a later one.}
+\label{tab:runtime}
+\begin{tabular}{lrrr}
+\toprule
+Runtime & M1 (ms) & M2 (ms) & Reduction \\
+\midrule
+Eager PyTorch & 13.51 & 13.58 & $-$0.6\% \\
+TorchScript (frozen) & 9.14 & 8.31 & 9.0\% \\
+TorchScript + channels-last & 8.76 & 7.68 & 12.3\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Efficiency}
+\textbf{Size and compute.} For every seed, M2's file occupies 1.87\,MiB compared with 5.84\,MiB for M1 ($3.11\times$, a 67.9\% reduction). Quantization lowers numerical precision rather than the number of operations, so the parameter count (1.53\,M) and MACs (79.95\,M) remain unchanged.
+
+\textbf{Latency.} In the joint nine-model benchmark, M2 required 6.12\,ms per image compared with 6.83\,ms for M1, a reduction of 10.3\%~$\pm$~0.1 (10.25--10.41\% per seed). M2 was faster than M1 in approximately 91\% of paired runs and in all five rounds for every seed, yet the 30\% target was not reached. Absolute latency on the shared Colab CPU varies between sessions: an earlier Item~4 session measured the seed-42 models at 11.00, 11.01 and 9.42\,ms (a 14.4\% reduction), and the relative reduction across all sessions ranged from 10.3\% to 14.9\%. In every session, the result remains well below the target.
+
+\textbf{Runtime effects outweigh INT8 arithmetic.} Table~\ref{tab:runtime} summarises exploratory benchmarks from Item~3. Under eager PyTorch execution, M2 was no faster than M1, as per-operator overhead masked the cheaper INT8 arithmetic. Freezing the graph with TorchScript reduced latency by 32--39\% for every model, and the channels-last memory format yielded a further 12.7--13.7\% reduction in a later session. The advantage of INT8 became apparent only once these overheads had been removed.
+
+\textbf{Why the speed-up is limited.} Operator-level profiling (Figure~\ref{fig:profile}) shows that FP32 convolutions in the protected blocks still account for 40\% of M2's CPU time, compared with 24\% for the INT8 convolutions. The seven protected blocks contain only 8.2\% of the feature-extractor parameters, yet they perform 46\% of its convolution MACs and account for approximately 52\% of its latency, because they operate on the largest feature maps ($128^2$ down to $16^2$, Figure~\ref{fig:pipeline}). Conversion between FP32 and INT8 contributes only 0.7\% of the run time. The blocks that must remain in FP32 to preserve accuracy are therefore the same blocks that dominate execution time.
+
+\textbf{Memory.} Peak inference memory was 277.3\,MiB for all three models, approximately 30\,MiB above the process footprint before the model was loaded. Because process memory is dominated by the PyTorch runtime and activations, the 4\,MiB saved on weights is not visible at this level.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig5_profile.png}
+\caption{CPU time per image by operation category for seed-42 M1 and M2 (channels-last, 1 thread; Item 3 profiling on validation images).}
+\label{fig:profile}
+\end{figure}
+
+\subsection{Error Analysis}
+The following analysis is based on the seed-42 models, for which per-image predictions and confusion matrices were retained.
+
+\textbf{Binary errors.} Figure~\ref{fig:confusion} presents the binary confusion matrices. M1 produces the fewest false alarms on real images (173, a false-positive rate of 2.16\%), whereas M2 misses the fewest AI-generated images (276, a false-negative rate of 3.45\%). Relative to M1, M2 exchanges 91 additional false positives for 104 fewer false negatives. Its error profile is consequently more balanced than those of M0 and M1, both of which miss AI-generated images more often than they misclassify real ones.
+
+\textbf{Per-generator analysis.} Figure~\ref{fig:pergen}(a) shows binary recall for each generator. Midjourney is the most difficult generator for all three models (83.8\%, 88.7\% and 88.6\%); in the nine-class predictions, 17.0\% of Midjourney images are labelled as real by M0, 11.4\% by M1 and 12.5\% by M2. M2's recall is at least as high as M0's for all eight generators, whereas M1 falls below M0 on ADM, SD14, SD15 and Wukong. For seed 42, distillation therefore improved detection of the hardest generator (Midjourney, +4.9\,pp) and of VQDM (+4.0\,pp), but slightly weakened detection of the Stable Diffusion family.
+
+\textbf{Generator attribution.} Identifying the specific generator is considerably harder than binary detection (Figure~\ref{fig:pergen}(b)). Most confusion occurs among SD14, SD15 and Wukong. M0 assigns 42.9\% of SD14 images to SD15. M1 shifts an even larger share in that direction (56.6\%), so its SD14 attribution falls to 12.6\%. M2 shifts in the opposite direction, assigning 53.4\% of SD15 images to SD14; SD15 attribution consequently drops to 30.1\% while SD14 rises to 59.2\%. These shifts affect nine-class macro-F1 but have little influence on the binary decision, since the confusion remains confined to AI-generated classes.
+
+\textbf{Confident errors.} Of M2's 540 binary errors, 243 (45\%) were made with a confidence of at least 90\%; mean confidence was 82.0\% for false positives and 83.0\% for false negatives. Since the models are frequently wrong with high confidence, the raw probability should not be presented to users as a calibrated likelihood. Inspection of randomly sampled errors did not reveal a single dominant cause; the false positives include ordinary outdoor and close-up photographs.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.817\textwidth]{fig6_per_generator.png}
+\caption{Per-generator results of the seed-42 models on the test set. (a) Share of each generator's images detected as AI-generated. (b) Share assigned to the correct generator class.}
+\label{fig:pergen}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Hypothesis evaluation on the test set, three seeds. $^{*}$Ratio of mean gains (0.300/0.098); per seed it is 124\% (seeds 42 and 44) and undefined for seed 43, where M1 did not beat M0.}
+\label{tab:hyp}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccc}
+\toprule
+Hyp. & Requirement & Target & Observed & Met \\
+\midrule
+H1 & Mean M1 gain & $\geq$1.5\,pp & 0.10\,pp & No \\
+H1 & Gain $>$ seed SD & $>$0.36\,pp & 0.10\,pp & No \\
+H2 & Gain retention & $\geq$50\% & 306\%$^{*}$ & Yes \\
+H2 & Compression vs.\ M1 & $\geq$3$\times$ & 3.11$\times$ & Yes \\
+H2 & Latency reduction & $\geq$30\% & 10.3\% & No \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Hypothesis Evaluation}
+Table~\ref{tab:hyp} compares the observed results with the targets fixed in Item~1.
+
+\textbf{H1 is not supported.} The mean gain of 0.10\,pp is less than one tenth of the 1.5\,pp target, its confidence interval includes zero, and it is smaller than the seed-to-seed standard deviation of both M0 (0.13\,pp) and M1 (0.36\,pp). No individual seed approaches the target; the largest gain observed is 0.39\,pp.
+
+\textbf{H2 is only partially supported.} M2 is $3.11\times$ smaller than M1 and retains more than the whole of M1's (small) gain, but latency decreases by 10.3\% rather than the required 30\%. The retention criterion is easily satisfied when the reference gain is this small, and for seed 43 it is undefined. The fallback comparison with M0 leads to the same conclusion: on average, M2 is 0.30\,pp more accurate than M0, $3.11\times$ smaller and 10.3\% faster. It should also be noted that latency was measured on a cloud Xeon CPU rather than on the INT8-capable laptop or phone CPU specified in H2.
+
+\subsection{Discussion}
+\textbf{Interpretation.} Distillation did not provide a reliable improvement. The single-seed result available before the additional runs (+0.34\,pp) suggested a small positive effect, but seed 43 reversed it, which illustrates how readily a single run can mislead when effects are this small. For seed 42, distillation also redistributed errors rather than eliminating them, improving Midjourney and VQDM detection at the expense of the Stable Diffusion generators. Selective QAT, by contrast, transformed an unusable quantized model (59.76\%) into one that matches or exceeds M1 on every seed, with a $3.11\times$ smaller file and a 10--15\% lower latency. A single observation from the ablations accounts for both the failure of full INT8 and the modest gains of selective INT8: the early, high-resolution blocks are both the most sensitive to rounding and the most expensive to execute.
+
+\textbf{Possible explanations (untested).} M0 already reaches 96.3\%, leaving less than 4\,pp of headroom, so a 1.5\,pp gain was an ambitious target. In addition, $T$ and $\alpha$ were not tuned, and 10 epochs may be insufficient for the student to benefit from soft targets. The nine-class teacher may primarily convey which generators resemble one another, as the SD14/SD15 shifts suggest, rather than the real-versus-generated boundary measured by the binary metric; the planned binary-teacher ablation would test this hypothesis. Finally, M2's small advantage over M1 may stem from the three additional fine-tuning epochs of QAT rather than from quantization itself, and we therefore describe QAT as preserving, rather than improving, accuracy.
+
+\textbf{Comparison with prior work.} Our M0 (96.32\% test accuracy) exceeds the 95.19\% reported by LAID for spatial-domain MobileNetV3-Small~\cite{chivaran2025}; however, the subset, resolution and training settings differ, so the comparison is not like-for-like. Tiny-LaDeDa obtained a 4.2\,mAP gain from distillation~\cite{cavia2024}, far larger than our 0.10\,pp, but under a different task formulation, dataset and metric, and from a considerably weaker baseline. The failure of full INT8 quantization is consistent with Jacob et al.~\cite{jacob2018}, who found compact networks more difficult to quantize. Our speed-up is well below the roughly 50\% latency reduction they report; their measurements relied on integer-only kernels on mobile hardware, whereas our mixed-precision model keeps the most expensive blocks in FP32 and runs on a cloud CPU. Lastly, because all generators appear during training, our results do not address generalisation to unseen generators, for which GenImage reports substantial drops~\cite{zhu2023}.
+
+\textbf{Implications for deployment.} For the TruthLens application, M2 is the most practical choice: it is the smallest and fastest model and at least as accurate as the alternatives. Its more balanced error profile is important from a user perspective, since a false alarm on a genuine photograph is as harmful as a missed fake. Its confident errors, however, imply that the application should present the output as an estimate rather than as conclusive evidence.
+
+\section{Conclusion and Future Work}
+Distilling ResNet-50 into MobileNetV3-Small produced no reliable improvement across three seeds (+0.10\,pp on average), and H1 is therefore not supported. Selective QAT yielded a mixed INT8/FP32 model that is as accurate as M1, $3.11\times$ smaller and approximately 10\% faster; H2 is thus satisfied with respect to compression and accuracy retention, but not latency. The principal finding is that, for this network, the layers most sensitive to quantization are also those that dominate CPU execution time.
+
+\textbf{Limitations.} Three seeds suffice to reveal the instability of distillation but are too few for a sign test to reach significance. $T$ and $\alpha$ were fixed, and the temperature and binary-teacher ablations were not performed. The seed-42 M1 run was resumed with a new optimiser state after an interruption. All quantization choices were made on seed-42 validation data and reused for the remaining seeds. Latency was measured on a shared Colab Xeon CPU rather than on the phone or laptop CPU specified in H2, and absolute values varied between sessions. The error analysis is limited to seed 42. Robustness to unseen generators, JPEG re-compression and blur was not evaluated, even though the proposal listed robustness as a secondary metric. Finally, output probabilities are uncalibrated, peak RSS includes framework overhead, MACs are theoretical counts, and the leakage checks compare file names only.
+
+\textbf{Future work.} In order of priority, future work should (1) carry out the planned distillation ablations ($T \in \{2, 4, 8\}$, a binary teacher and a tuned $\alpha$) with additional seeds; (2) benchmark M0--M2 on an INT8-capable phone CPU; (3) reduce the cost or quantization sensitivity of the early blocks, for instance through per-channel activation ranges or an alternative stem; and (4) evaluate generalisation to unseen generators and compressed images, and calibrate the output probabilities before they are presented to users.
+
+\section*{Code and Reproducibility}
+The repository contains the dataset-generation notebook and split manifests, the Item 1--4 notebooks (including the multi-seed notebook), configuration files, training histories, quantization and benchmark results, and the scripts used to produce the figures. The SHA-256 hashes of the seed-42 deployment files (M0: \texttt{8172ae54...}, M1: \texttt{c214ad14...}, M2: \texttt{23bb064d...}) were verified prior to test evaluation, and all nine deployment files were hash-locked before the multi-seed test run. Model weights and images are not included owing to their size and to the GenImage and ImageNet licence terms.
+
+\section*{Individual Contributions}
+This is a two-person team approved by the instructor, and the work was divided according to the roles agreed in Item~1. Both members reviewed each other's work and shared the writing of every report.
+\begin{itemize}
+\item \textbf{Nafeesa Mahek:} research proposal (Item~1); dataset construction and analysis; the TruthLens demo app.
+\item \textbf{Najeyah Waseem:} training of the M0 baseline and the ResNet-50 teacher; knowledge distillation (M1); quantization experiments and selection of M2; latency benchmarking; the three-seed experiments.
+\end{itemize}
+
+\section*{AI-Use Statement}
+We used AI tools throughout the project. We made the research decisions, ran all experiments, and checked every number and reference against our notebooks and the original papers. No results, experiments or references were generated by AI.
+\begin{itemize}
+\item \textbf{Item 1:} Claude and Perplexity summarised papers, compared research ideas, helped debug the pilot code, and helped draft and edit the proposal, which was also checked with the course AI Reviewer prompt.
+\item \textbf{Item 2:} Claude helped organise and draft the two milestone reports, review the papers, manifests and notebooks, and draw the M0 architecture figure from the model configuration.
+\item \textbf{Item 3:} Claude reviewed the training notebook and its outputs, helped organise and draft the report, and redrew figures from values logged in the notebook.
+\item \textbf{Item 4 (this paper):} Claude (Anthropic) helped draft and edit the text from our notebooks and earlier reports, drew Figure 3 from values printed in the multi-seed notebook, and cross-checked numbers against notebook outputs. Figures 1, 2 and 6 were drawn with Python from notebook values, and Figures 5 and 4 are reused from Item 3.
+\end{itemize}
+We are responsible for all content, code and results in this submission.
+
+\begin{thebibliography}{11}
+\bibitem{howard2019} A.~Howard, M.~Sandler, G.~Chu, L.-C. Chen, B.~Chen, M.~Tan, W.~Wang, Y.~Zhu, R.~Pang, V.~Vasudevan, Q.~V. Le, and H.~Adam, ``Searching for MobileNetV3,'' in \emph{Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)}, 2019, pp. 1314--1324.
+\bibitem{he2016} K.~He, X.~Zhang, S.~Ren, and J.~Sun, ``Deep residual learning for image recognition,'' in \emph{Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2016, pp. 770--778.
+\bibitem{hinton2015} G.~Hinton, O.~Vinyals, and J.~Dean, ``Distilling the knowledge in a neural network,'' \emph{NIPS Deep Learning Workshop}, arXiv:1503.02531, 2015.
+\bibitem{jacob2018} B.~Jacob, S.~Kligys, B.~Chen, M.~Zhu, M.~Tang, A.~Howard, H.~Adam, and D.~Kalenichenko, ``Quantization and training of neural networks for efficient integer-arithmetic-only inference,'' in \emph{Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2018, pp. 2704--2713.
+\bibitem{krishnamoorthi2018} R.~Krishnamoorthi, ``Quantizing deep convolutional networks for efficient inference: A whitepaper,'' arXiv:1806.08342, 2018.
+\bibitem{zhu2023} M.~Zhu, H.~Chen, Q.~Yan, X.~Huang, G.~Lin, W.~Li, Z.~Tu, H.~Hu, J.~Hu, and Y.~Wang, ``GenImage: A million-scale benchmark for detecting AI-generated image,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS), Datasets and Benchmarks Track}, vol.~36, 2023.
+\bibitem{chivaran2025} N.~Chivaran and J.~Ni, ``LAID: Lightweight AI-generated image detection in spatial and spectral domains,'' arXiv:2507.05162, 2025.
+\bibitem{cavia2024} B.~Cavia, E.~Horwitz, T.~Reiss, and Y.~Hoshen, ``Real-time deepfake detection in the real-world,'' arXiv:2406.09398, 2024.
+\bibitem{mcnemar1947} Q.~McNemar, ``Note on the sampling error of the difference between correlated proportions or percentages,'' \emph{Psychometrika}, vol.~12, no.~2, pp. 153--157, 1947.
+\bibitem{holm1979} S.~Holm, ``A simple sequentially rejective multiple test procedure,'' \emph{Scandinavian Journal of Statistics}, vol.~6, no.~2, pp. 65--70, 1979.
+\bibitem{efron1993} B.~Efron and R.~J. Tibshirani, \emph{An Introduction to the Bootstrap}. New York, NY, USA: Chapman \& Hall, 1993.
+\end{thebibliography}
+
+\end{document}
